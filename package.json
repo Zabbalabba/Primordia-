@@ -9,7 +9,8 @@
     "simtest": "node tools/simtest.mjs",
     "savetest": "node tools/savetest.mjs",
     "build": "node tools/build.mjs",
-    "icons": "node tools/make-icons.cjs http://localhost:8080"
+    "icons": "node tools/make-icons.cjs http://localhost:8080",
+    "check": "node tools/check.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.24.0"

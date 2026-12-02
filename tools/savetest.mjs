@@ -33,7 +33,11 @@ const gz = new Uint8Array(await new Response(new Blob([json]).stream().pipeThrou
 console.log('save json', (json.length / 1024).toFixed(0), 'KB; gzip', (gz.length / 1024).toFixed(0), 'KB; base64 ~', ((gz.length * 4) / 3 / 1024).toFixed(0), 'KB');
 const { world: r, meta } = deserialize(JSON.parse(json));
 r.autopilot = true;
-const cmp = (label, a, b) => console.log(label.padEnd(18), a, b, a === b ? 'ok' : 'DIFF');
+let diffs = 0;
+const cmp = (label, a, b) => {
+  if (a !== b) diffs++;
+  console.log(label.padEnd(18), a, b, a === b ? 'ok' : 'DIFF');
+};
 cmp('time', Math.round(w.time), Math.round(r.time));
 cmp('cells', w.cells.length, r.cells.length);
 cmp('food', w.food.length, r.food.length);
@@ -65,3 +69,7 @@ for (let i = 0; i < 30 * 60; i++) {
   if (r.player && r.progress.readyToDivide) r.playerDivide(r.player.genome);
 }
 console.log('restored world ran 60s more: cells', r.cells.length, 'time', Math.round(r.time), 'gameOver', r.gameOver);
+if (diffs) {
+  console.error(`savetest: ${diffs} field(s) differ after restore`);
+  process.exitCode = 1;
+}
