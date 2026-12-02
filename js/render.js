@@ -4,6 +4,7 @@
 // more about what is in view.
 
 import { drawCell, glowSprite } from './cellDraw.js';
+import { foodLook, drawFoodSprite } from './foodDraw.js';
 import { sightOutline, canSee, glimpseRange, maxRange } from './vision.js';
 import { TAU, clamp, RNG } from './util.js';
 
@@ -25,7 +26,11 @@ export class Renderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.world = world;
-    this.cam = { x: world.size / 2, y: world.size / 2, zoom: 1 };
+    // `span` is how many µm fit across the shorter side of the screen.
+    this.cam = { x: world.size / 2, y: world.size / 2, zoom: 1, span: 420 };
+    this.drift = { x: 0, y: 0 };
+    this.swirl = [];
+    for (let i = 0; i < 46; i++) this.swirl.push({ a: Math.random() * Math.PI * 2, d: Math.random(), s: 0.5 + Math.random() });
     this.userZoom = 1;
     this.bg = document.createElement('canvas');
     this.fog = document.createElement('canvas');
@@ -46,6 +51,7 @@ export class Renderer {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = this.canvas.clientWidth || window.innerWidth;
     const h = this.canvas.clientHeight || window.innerHeight;
+    this.dprSeen = window.devicePixelRatio || 1;
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
     this.dpr = dpr;
@@ -58,7 +64,7 @@ export class Renderer {
 
   get scale() {
     const m = Math.min(this.w, this.h);
-    return (m / (m < 600 ? 470 : 720)) * this.cam.zoom;
+    return (m / this.cam.span) * this.userZoom;
   }
 
   buildBackground() {
@@ -118,13 +124,31 @@ export class Renderer {
       this.cam.x += (p.x - this.cam.x) * k;
       this.cam.y += (p.y - this.cam.y) * k;
       // Zoom out a little for big cells and for long sight.
-      const sightK = clamp(1.12 - (maxRange(p) - 220) / 900, 0.8, 1.12);
-      const target = this.userZoom * clamp(1.15 - (p.r - 13) / 60, 0.6, 1.2) * sightK;
-      this.cam.zoom += (target - this.cam.zoom) * (1 - Math.exp(-dt * 2));
+      // Frame what the cell can sense, and a bit more for big cells: the view
+      // widens as sight evolves.
+      // On small screens the cell must stay a readable size, so the view
+      // only widens as far as that allows (radius at least ~14 px).
+      const minDim = Math.min(this.w, this.h) || 400;
+      const minR = Math.max(14, minDim * 0.03);
+      const maxSpan = Math.max(170, (minDim * p.r) / minR);
+      const target = clamp(Math.max(maxRange(p) * 2.15, p.r * 26), 170, Math.min(640, maxSpan));
+      this.cam.span += (target - this.cam.span) * (1 - Math.exp(-dt * 1.5));
     }
   }
 
+  /**
+   * Phones (iOS home-screen apps in particular) can settle on their final
+   * screen size after launch without firing a resize event. Check every
+   * frame so the drawing never gets stretched to fit.
+   */
+  fitToScreen() {
+    const cw = this.canvas.clientWidth;
+    const ch = this.canvas.clientHeight;
+    if (cw && ch && (cw !== this.w || ch !== this.h || (window.devicePixelRatio || 1) !== this.dprSeen)) this.resize();
+  }
+
   render() {
+    this.fitToScreen();
     const ctx = this.ctx;
     const w = this.w;
     const h = this.h;
@@ -192,21 +216,52 @@ export class Renderer {
       ctx.fill();
     }
 
-    // Food: small glowing motes.
-    const foodGlow = s > 0.7;
+    // Food: little algae, bacteria, flakes and fragments that drift and turn.
+    // Zoomed far out they are just glowing motes.
+    const detailed = s > 0.7;
+    const base = detailed ? ctx.getTransform() : null;
     for (const f of world.food) {
       if (!inView(f.x, f.y, 10)) continue;
-      const [hue, sat, size] = FOOD_GLOW[f.kind];
       const fade = f.age > f.life - 5 ? Math.max(0, (f.life - f.age) / 5) : 1;
-      ctx.globalAlpha = fade;
-      if (foodGlow && f.kind !== 'detritus') {
-        const tw = 1 + 0.15 * Math.sin(t * 3 + f.rot * 10);
-        ctx.drawImage(glowSprite(hue, sat), f.x - size * tw, f.y - size * tw, size * 2 * tw, size * 2 * tw);
+      if (detailed) {
+        const look = foodLook(f);
+        const wob = f.kind === 'bacteria' ? Math.sin(t * 6 + f.rot * 9) * 0.18 : 0;
+        const bx = Math.sin(t * 0.7 + f.rot * 3) * 0.4;
+        const by = Math.cos(t * 0.6 + f.rot * 5) * 0.4;
+        ctx.globalAlpha = fade * (f.kind === 'algae' ? 0.85 + 0.15 * Math.sin(t * 2 + f.rot * 10) : 1);
+        drawFoodSprite(ctx, base, look.img, f.x + bx, f.y + by, f.rot + t * look.spin + wob, look.size);
+        continue;
       }
+      const [hue, sat] = FOOD_GLOW[f.kind];
+      ctx.globalAlpha = fade;
       ctx.fillStyle = `hsla(${hue}, ${sat}%, 78%, ${f.kind === 'detritus' ? 0.5 : 0.95})`;
       ctx.fillRect(f.x - 1, f.y - 1, 2, 2);
     }
+    if (base) ctx.setTransform(base);
     ctx.globalAlpha = 1;
+
+    // Viruses: tiny host-coloured specks with a hard glint.
+    const vs = this.world.viruses;
+    for (const v of vs) {
+      if (!inView(v.x, v.y, 6)) continue;
+      const sp = this.world.species.get(v.strain);
+      const hue = sp ? (sp.hue + 300) % 360 : 300;
+      const tw = 1 + 0.25 * Math.sin(t * 5 + v.phase);
+      ctx.drawImage(glowSprite(hue, 90), v.x - 4 * tw, v.y - 4 * tw, 8 * tw, 8 * tw);
+      ctx.strokeStyle = `hsla(${hue}, 100%, 85%, 0.9)`;
+      ctx.lineWidth = 0.5;
+      ctx.beginPath();
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * TAU + v.phase;
+        if (i === 0) ctx.moveTo(v.x + Math.cos(a) * 1.3, v.y + Math.sin(a) * 1.3);
+        else ctx.lineTo(v.x + Math.cos(a) * 1.3, v.y + Math.sin(a) * 1.3);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    }
+
+    // The rotifer: a many-celled animal, drawn as a translucent giant.
+    for (const g of this.world.giants) if (inView(g.x, g.y, g.r * 4)) this.drawGiant(ctx, g, t);
 
     // Toxin clouds.
     for (const cl of world.clouds) {
@@ -255,7 +310,18 @@ export class Renderer {
       let look = c.heading;
       if (c.ai.prey && !c.ai.prey.dead) look = Math.atan2(c.ai.prey.y - c.y, c.ai.prey.x - c.x);
       if (c.isPlayer && this.lookTarget) look = Math.atan2(this.lookTarget.y - c.y, this.lookTarget.x - c.x);
-      drawCell(ctx, c.genome, c.r, { x: c.x, y: c.y, heading: c.heading, thrustLevel: c.thrustLevel, biteAnim: c.biteAnim, flash: c.flash, phase: c.phase, look }, t, {
+      if (c.attachedTo && !c.attachedTo.dead) {
+        // Colony bridges.
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.strokeStyle = `hsla(${c.genome.hue}, 100%, 70%, 0.45)`;
+        ctx.lineWidth = Math.max(1, c.r * 0.35);
+        ctx.beginPath();
+        ctx.moveTo(c.x, c.y);
+        ctx.lineTo(c.attachedTo.x, c.attachedTo.y);
+        ctx.stroke();
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      drawCell(ctx, c.genome, c.r, { x: c.x, y: c.y, heading: c.heading, thrustLevel: c.thrustLevel, twitch: c.twitch, tumble: c.tumble, biteAnim: c.biteAnim, flash: c.flash, phase: c.phase, look, cyst: c.cyst, infected: !!c.infection && (c.isPlayer || clarity >= 2 || c.speciesId === lineage), guest: c.guest, meal: c.meal }, t, {
         simple,
         blob,
         blobSat: 25,
@@ -277,6 +343,23 @@ export class Renderer {
           ctx.setLineDash([]);
         }
       }
+    }
+
+    // Scent: chemoreceptors point toward food.
+    if (player && player.scent && !player.cyst) {
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 8; i++) {
+        const v = player.scent[i];
+        if (v < 0.25) continue;
+        const a = (i / 8) * TAU;
+        const rr = player.r * 2.1 + 4;
+        ctx.strokeStyle = `rgba(120, 255, 170, ${0.15 + 0.4 * v})`;
+        ctx.lineWidth = 1.5 / Math.max(0.6, s);
+        ctx.beginPath();
+        ctx.arc(player.x, player.y, rr, a - 0.22, a + 0.22);
+        ctx.stroke();
+      }
+      ctx.globalCompositeOperation = 'source-over';
     }
 
     // Effects.
@@ -310,6 +393,39 @@ export class Renderer {
           ctx.beginPath();
           ctx.moveTo(f.x + Math.cos(a) * 3, f.y + Math.sin(a) * 3);
           ctx.lineTo(f.x + Math.cos(a) * (5 + k * 12), f.y + Math.sin(a) * (5 + k * 12));
+          ctx.stroke();
+        }
+      } else if (f.type === 'engulf') {
+        ctx.strokeStyle = `hsla(${f.hue}, 100%, 75%, ${0.9 * (1 - k)})`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r * (1.6 - k), 0, TAU);
+        ctx.stroke();
+      } else if (f.type === 'absorb') {
+        // Food drawn in through the membrane: it slides toward the middle of
+        // the cell, shrinks and fades, and the membrane ripples where it went in.
+        const c = f.cell;
+        if (!c || c.dead) continue;
+        const e = k * k * (3 - 2 * k);
+        const tx = c.x + (f.x - c.x) * 0.25;
+        const ty = c.y + (f.y - c.y) * 0.25;
+        const x = f.x + (tx - f.x) * e;
+        const y = f.y + (ty - f.y) * e;
+        if (s > 0.7) {
+          const look = foodLook(f);
+          const m = ctx.getTransform();
+          ctx.globalAlpha = 1 - k * k;
+          drawFoodSprite(ctx, m, look.img, x, y, f.rot + k * 3, look.size * (1 - 0.65 * e));
+          ctx.setTransform(m);
+          ctx.globalAlpha = 1;
+        }
+        if (k > 0.35) {
+          const q = (k - 0.35) / 0.65;
+          const ang = Math.atan2(f.y - c.y, f.x - c.x);
+          ctx.strokeStyle = `rgba(200, 255, 230, ${0.55 * (1 - q)})`;
+          ctx.lineWidth = Math.max(0.4, c.r * 0.06);
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, c.r * (1.02 + 0.12 * q), ang - 0.5 - q * 0.4, ang + 0.5 + q * 0.4);
           ctx.stroke();
         }
       } else if (f.type === 'eat') {
@@ -355,9 +471,12 @@ export class Renderer {
 
     // Drifting marine snow.
     ctx.globalCompositeOperation = 'lighter';
+    const cur = this.world.env.current(this.cam.x, this.cam.y, this._cur || (this._cur = { x: 0, y: 0 }));
+    this.drift.x += cur.x * 0.016;
+    this.drift.y += cur.y * 0.016;
     for (const m of this.motes) {
-      const px = (((m.x * w - this.cam.x * s * m.z * 0.3) % w) + w) % w;
-      const py = (((m.y * h - this.cam.y * s * m.z * 0.3 + t * 6 * m.z) % h) + h) % h;
+      const px = (((m.x * w + (this.drift.x - this.cam.x) * s * m.z * 0.6) % w) + w) % w;
+      const py = (((m.y * h + (this.drift.y - this.cam.y) * s * m.z * 0.6 + t * 4 * m.z) % h) + h) % h;
       ctx.fillStyle = `rgba(140, 200, 255, ${0.05 + 0.12 * m.z})`;
       ctx.beginPath();
       ctx.arc(px, py, m.s * m.z * 1.4, 0, TAU);
@@ -365,6 +484,12 @@ export class Renderer {
     }
     ctx.globalCompositeOperation = 'source-over';
 
+    // Night: the water darkens, and life's own glow stands out more.
+    const night = 1 - this.world.env.dayLight;
+    if (night > 0.05) {
+      ctx.fillStyle = `rgba(0, 2, 12, ${night * 0.45})`;
+      ctx.fillRect(0, 0, w, h);
+    }
     if (player) {
       this.drawDarkness(ctx, player, s);
       this.drawGlimpses(ctx, glimpsed, player, clarity, s, t);
@@ -379,6 +504,75 @@ export class Renderer {
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, w, h);
     }
+  }
+
+  drawGiant(ctx, g, t) {
+    ctx.save();
+    ctx.translate(g.x, g.y);
+    ctx.rotate(g.heading);
+    const R = g.r;
+    ctx.globalCompositeOperation = 'lighter';
+    // Feeding current: streaks spiralling into the mouth.
+    if (g.feeding) {
+      for (const p of this.swirl) {
+        p.d -= 0.006 * p.s;
+        p.a += 0.03 * p.s;
+        if (p.d < 0.05) p.d = 1;
+        const rr = 20 + p.d * 140;
+        const x = R + Math.cos(p.a) * rr;
+        const y = Math.sin(p.a) * rr;
+        ctx.strokeStyle = `rgba(200, 230, 255, ${0.25 * (1 - p.d) + 0.05})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(R, 0, rr, p.a, p.a + 0.18 * p.s);
+        ctx.stroke();
+        void x;
+        void y;
+      }
+    }
+    // Body: trunk and foot.
+    const body = new Path2D();
+    body.moveTo(R * 0.9, -R * 0.55);
+    body.quadraticCurveTo(R * 0.2, -R * 0.7, -R * 0.8, -R * 0.35);
+    body.quadraticCurveTo(-R * 1.6, -R * 0.15, -R * 2.1, 0);
+    body.quadraticCurveTo(-R * 1.6, R * 0.15, -R * 0.8, R * 0.35);
+    body.quadraticCurveTo(R * 0.2, R * 0.7, R * 0.9, R * 0.55);
+    body.closePath();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(40, 32, 20, 0.35)';
+    ctx.fill(body);
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = 'rgba(255, 230, 170, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.stroke(body);
+    // Inner organs: the chewing mastax and a gut.
+    ctx.fillStyle = 'rgba(255, 200, 120, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(R * 0.2, 0, R * 0.25, R * 0.18, 0, 0, TAU);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 210, 140, 0.35)';
+    ctx.beginPath();
+    ctx.moveTo(R * 0.05, 0);
+    ctx.quadraticCurveTo(-R * 0.6, R * 0.15, -R * 1.2, 0);
+    ctx.stroke();
+    // The corona: two wheels of beating cilia.
+    for (const side of [-1, 1]) {
+      const cx = R * 0.95;
+      const cy = side * R * 0.38;
+      ctx.strokeStyle = 'rgba(255, 240, 200, 0.5)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * 0.36, 0, TAU);
+      ctx.stroke();
+      for (let i = 0; i < 16; i++) {
+        const a = (i / 16) * TAU + t * (g.feeding ? 6 : 1.5) * side;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(a) * R * 0.36, cy + Math.sin(a) * R * 0.36);
+        ctx.lineTo(cx + Math.cos(a) * R * 0.5, cy + Math.sin(a) * R * 0.5);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   /** Darkness everywhere except the shape of what the player can see. */
